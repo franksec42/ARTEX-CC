@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- `capture_command_output` no longer runs commands whose targets it cannot scope-check. Before, a command that named no host (for example `cat ~/.ssh/id_rsa`), hid its host behind shell expansion (`$(...)`, `$VAR`, backticks, `$'\x..'`), or used a decimal, hex or IPv6 URL host ran without any scope check, and `github.com` and `golang.org` were always exempt. It now refuses a command that names no domain or dotted IPv4 target, uses shell expansion outside single quotes, `eval`, `xargs`, a nested shell, an inline interpreter (`python -c`, `perl -e` and similar) or `base64`/`xxd` decoding, uses a numeric, hex or IPv6 URL host, or contains an invalid dotted IPv4 address. `github.com` and `golang.org` are now scope-checked like any other host. The check is a denylist and does not catch every way to hide a host; a scheme-less numeric host such as `curl 134744072` still passes.
+
+### Upgrade notes
+- Agents that called `capture_command_output` with a command that names no target, such as `cat output.txt`, now get an error. Name the in-scope target literally in the command, or use `save_evidence` for local files.
+
 ## [0.7.0] - 2026-11-26
 
 ### Upgrade notes

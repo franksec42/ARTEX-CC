@@ -202,7 +202,10 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64) Too
 		Name:     "capture_command_output",
 		Category: CategoryEvidence,
 		Description: "Run a command and save its combined stdout+stderr as evidence (kind=poc_output). " +
-			"The command must only target in-scope hosts. Returns evidence ID, exit code, and an output preview.",
+			"The command must name at least one in-scope target (domain or dotted IPv4) literally, and every host it names must be in scope. " +
+			"Commands whose targets cannot be checked are refused: shell expansion outside single quotes ($VAR, ${...}, $(...), backticks, <(...)), " +
+			"eval, xargs, nested shells (sh/bash -c or piping into a shell), inline interpreters (python -c, perl -e and similar), " +
+			"base64/xxd decoding, and numeric, hex or IPv6 URL hosts. Returns evidence ID, exit code, and an output preview.",
 		Schema: obj(map[string]any{
 			"finding_id":  intp("finding to attach this evidence to"),
 			"command":     str("shell command to execute"),
@@ -234,7 +237,14 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64) Too
 				return errResult(fmt.Sprintf("finding %d not found", findingID)), nil
 			}
 
+			if msg := commandRefusal(a.Command); msg != "" {
+				return errResult(msg), nil
+			}
 			targets := extractTargets(a.Command)
+			if len(targets) == 0 {
+				return errResult("command names no target host, so its scope cannot be checked: " +
+					"name the in-scope target (domain or dotted IPv4) literally in the command"), nil
+			}
 			for _, target := range targets {
 				inScope, reason, _, err := store.IsInScope(ctx, taskID, target)
 				if err != nil {
@@ -315,9 +325,6 @@ func extractTargets(command string) []string {
 
 	for _, m := range domainRe.FindAllString(command, -1) {
 		m = strings.ToLower(m)
-		if m == "github.com" || m == "golang.org" {
-			continue
-		}
 		if !seen[m] {
 			seen[m] = true
 			targets = append(targets, m)
@@ -325,6 +332,44 @@ func extractTargets(command string) []string {
 	}
 
 	return targets
+}
+
+var (
+	singleQuotedRe = regexp.MustCompile(`'[^']*'`)
+	// $' and $" are ANSI-C and locale quoting; they can spell a host in escapes.
+	expansionRe = regexp.MustCompile("\\$[A-Za-z0-9_{(?!@*#'\"-]|`|[<>]\\(")
+	// cmdPos anchors a word at the start of a shell command: line start or
+	// after ; & | ( or a newline.
+	indirectionRe = regexp.MustCompile(`(?:^|[;&|(\n]\s*)(?:eval|xargs|exec\s+(?:sh|bash|zsh|dash|ksh)|(?:sh|bash|zsh|dash|ksh|busybox\s+sh)\b)\b` +
+		`|\b(?:python[0-9.]*|perl|ruby|node|php|lua|awk|gawk|osascript)\s+(?:-[A-Za-z]*[ce][A-Za-z]*\b)` +
+		`|\bbase(?:32|64)\s+(?:-[A-Za-z]*d|--decode)|\bxxd\s+-[A-Za-z]*r`)
+	numericHostRe = regexp.MustCompile(`(?i)://(?:[^/@\s]*@)?(?:\[|0x[0-9a-f]+(?:[:/\s'"]|$)|[0-9]+(?:[:/\s'"]|$))`)
+	dottedQuadRe  = regexp.MustCompile(`\b[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\b`)
+)
+
+// commandRefusal reports why capture_command_output cannot scope-check a
+// command, or "" when the target hosts it names can be checked. It is a
+// denylist: it stops the known ways to hide a host from extractTargets, not
+// every possible one.
+func commandRefusal(command string) string {
+	unquoted := singleQuotedRe.ReplaceAllString(command, "''")
+	if expansionRe.MatchString(unquoted) {
+		return "command uses shell expansion ($VAR, ${...}, $(...), backticks or <(...)) outside single quotes, " +
+			"so the hosts it reaches cannot be scope-checked: write every target literally"
+	}
+	if indirectionRe.MatchString(command) {
+		return "command decodes or builds what it runs (eval, xargs, a nested shell, an inline interpreter, or base64/xxd decoding), " +
+			"so the hosts it reaches cannot be scope-checked: run the tool directly with literal targets"
+	}
+	if numericHostRe.MatchString(command) {
+		return "command uses a numeric or IPv6 URL host, which scope checks do not cover: use the dotted IPv4 address or the domain"
+	}
+	for _, m := range dottedQuadRe.FindAllString(command, -1) {
+		if net.ParseIP(m) == nil {
+			return fmt.Sprintf("%q is not a valid IPv4 address (octets above 255 or leading zeros): write it in plain dotted form", m)
+		}
+	}
+	return ""
 }
 
 func sanitizeForFilename(s string) string {
